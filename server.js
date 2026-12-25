@@ -17,8 +17,8 @@ const BOT_TOKEN = process.env.BOT_TOKEN;
 if (!BOT_TOKEN) console.error("BOT_TOKEN is missing");
 
 const balances = {};
-
 let bot = null;
+
 if (BOT_TOKEN) {
   bot = new TelegramBot(BOT_TOKEN, { polling: true });
   bot.on("polling_error", (err) => console.error("Polling error:", err.message));
@@ -36,6 +36,38 @@ if (BOT_TOKEN) {
 
 app.get("/", (req, res) => res.send("OK"));
 
+// 1. Отримати список подарунків, доступних боту
+app.get("/available-gifts", async (req, res) => {
+  try {
+    if (!bot) return res.json({ ok: false, error: "BOT_TOKEN missing" });
+    const data = await bot._request("getAvailableGifts", {});
+    res.json({ ok: true, data });
+  } catch (err) {
+    console.error("getAvailableGifts error:", err.message);
+    res.json({ ok: false, error: err.message });
+  }
+});
+
+// 2. Надіслати реальний подарунок користувачу
+app.post("/send-gift", async (req, res) => {
+  try {
+    if (!bot) return res.json({ ok: false, error: "BOT_TOKEN missing" });
+    const { userId, giftId, text } = req.body;
+    if (!userId || !giftId) return res.json({ ok: false, error: "Missing params" });
+
+    const result = await bot._request("sendGift", {
+      user_id: userId,
+      gift_id: giftId,
+      text: text || "Твій виграш із Random Gift! 🎉"
+    });
+    res.json({ ok: true, result });
+  } catch (err) {
+    console.error("sendGift error:", err.message);
+    res.json({ ok: false, error: err.message });
+  }
+});
+
+// 3. Поповнення зірок
 app.post("/create-invoice", async (req, res) => {
   try {
     if (!bot) return res.json({ ok: false, error: "BOT_TOKEN missing" });
