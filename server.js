@@ -56,7 +56,7 @@ app.post("/send-gift", async (req, res) => {
     if (!userId || !giftId) return res.json({ ok: false, error: "Missing params" });
 
     const result = await bot._request("sendGift", {
-      user_id: userId,
+      user_id: Number(userId),
       gift_id: giftId,
       text: text || "Твій виграш із Random Gift! 🎉"
     });
