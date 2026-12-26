@@ -69,11 +69,12 @@ async function getBalance(userId) {
 async function changeBalance(userId, delta) {
   if (!pool) return 0;
   const res = await pool.query(
-    `INSERT INTO users (user_id, balance, spins)
-     VALUES ($1, GREATEST(0, $2), CASE WHEN $2 < 0 THEN 1 ELSE 0 END)
+    `INSERT INTO users (user_id, balance, spins, weekly_spins)
+     VALUES ($1, GREATEST(0, $2), CASE WHEN $2 < 0 THEN 1 ELSE 0 END, CASE WHEN $2 < 0 THEN 1 ELSE 0 END)
      ON CONFLICT (user_id) DO UPDATE
      SET balance = GREATEST(0, users.balance + $2),
-         spins = CASE WHEN $2 < 0 THEN users.spins + 1 ELSE users.spins END
+         spins = CASE WHEN $2 < 0 THEN users.spins + 1 ELSE users.spins END,
+         weekly_spins = CASE WHEN $2 < 0 THEN COALESCE(users.weekly_spins, 0) + 1 ELSE COALESCE(users.weekly_spins, 0) END
      RETURNING balance, spins`,
     [Number(userId), Number(delta)]
   );
@@ -89,12 +90,12 @@ async function checkWeeklyReset() {
     const now = new Date();
     if (now.getTime() - weekStart.getTime() < WEEK_MS) return;
 
-    const cntRes = await pool.query("SELECT COUNT(*) as cnt FROM users WHERE weekly_spins > 0");
+    const cntRes = await pool.query("SELECT COUNT(*) as cnt FROM users WHERE COALESCE(weekly_spins, 0) > 0");
     const count = Number(cntRes.rows[0].cnt);
 
     if (count >= MIN_PARTICIPANTS) {
       const top = await pool.query(
-        "SELECT user_id, weekly_spins FROM users WHERE weekly_spins > 0 ORDER BY weekly_spins DESC LIMIT 3"
+        "SELECT user_id, weekly_spins FROM users WHERE COALESCE(weekly_spins, 0) > 0 ORDER BY weekly_spins DESC LIMIT 3"
       );
       const rewards = [30, 20, 15];
       for (let i = 0; i < top.rows.length; i++) {
@@ -108,11 +109,7 @@ async function checkWeeklyReset() {
           } catch (e) {}
         }
       }
-      console.log("Weekly payout done:", top.rows.map((r, i) => `${r.user_id}:+${rewards[i]}`).join(", "));
-    } else {
-      console.log("Weekly reset skipped: participants =", count);
     }
-
     await pool.query("UPDATE users SET weekly_spins = 0");
     await pool.query("UPDATE leaderboard_state SET week_start = NOW() WHERE id = 1");
   } catch (e) {
@@ -125,21 +122,10 @@ if (BOT_TOKEN) {
   bot = new TelegramBot(BOT_TOKEN, { polling: true });
   bot.on("polling_error", (err) => console.error("Polling error:", err.message));
 
-  (async () => {
-    try {
-      const me = await bot.getMe();
-      botUsername = me.username;
-      console.log("Bot username:", botUsername);
-    } catch (e) {
-      console.error("getMe error:", e.message);
-    }
-  })();
-
   bot.on("successful_payment", async (msg) => {
     try {
       const payload = JSON.parse(msg.successful_payment.invoice_payload);
-      const newBal = await changeBalance(payload.userId, Number(payload.amount));
-      console.log("Payment success:", payload.userId, payload.amount, "new balance:", newBal);
+      await changeBalance(payload.userId, Number(payload.amount));
     } catch (e) {
       console.error("Payment error:", e.message);
     }
@@ -148,7 +134,7 @@ if (BOT_TOKEN) {
   bot.onText(/\/start(?:\s+(.+))?/, async (msg, match) => {
     const userId = msg.from.id;
     const firstName = msg.from.first_name || "Гравець";
-    const payload = (match[1] || "").trim();
+    const payload = (match && match[1] ? match[1] : "").trim();
     try {
       const existing = await pool.query("SELECT user_id, referred_by, spins FROM users WHERE user_id = $1", [userId]);
       if (existing.rows.length === 0) {
@@ -180,10 +166,10 @@ if (BOT_TOKEN) {
         const result = await bot._request("getMyStarBalance", {});
         bot.sendMessage(msg.chat.id, `👋 Привіт, адмін! Баланс бота: ⭐️ ${result.amount} Stars`);
       } catch (err) {
-        bot.sendMessage(msg.chat.id, "Не вдалося отримати баланс бота: " + err.message);
+        bot.sendMessage(msg.chat.id, "Не вдалося отримати баланс: " + err.message);
       }
     } else {
-      bot.sendMessage(msg.chat.id, "👋 Привіт! Натисни кнопку «Open» знизу, щоб відкрити гру 🎰\n\n👥 Запрошуй друзів — і отримуй +10 ⭐️ за кожного, хто зробить перший прокрут!");
+      bot.sendMessage(msg.chat.id, "👋 Привіт! Натисни кнопку «Open» знизу, щоб відкрити гру 🎰");
     }
   });
 
@@ -200,7 +186,6 @@ if (BOT_TOKEN) {
 
 app.get("/", (req, res) => res.send("OK"));
 app.get("/health", (req, res) => res.send("OK"));
-app.get("/bot-info", (req, res) => res.json({ ok: true, username: botUsername }));
 
 app.get("/available-gifts", async (req, res) => {
   try {
@@ -284,7 +269,6 @@ app.post("/update-balance", async (req, res) => {
         if (bot) {
           try { await bot.sendMessage(row.referred_by, "🎉 Твій друг зробив перший прокрут! Ти отримав +10 ⭐️"); } catch (e) {}
         }
-        console.log(`Referral paid: ${uid} -> ${row.referred_by} +10`);
       }
       res.json({ ok: true, balance: row.balance });
     } else {
@@ -297,6 +281,12 @@ app.post("/update-balance", async (req, res) => {
 app.get("/referral/:userId", async (req, res) => {
   try {
     const uid = Number(req.params.userId);
+    if (!botUsername && bot) {
+      try {
+        const me = await bot.getMe();
+        botUsername = me.username;
+      } catch (e) {}
+    }
     const link = botUsername ? `https://t.me/${botUsername}?start=ref_${uid}` : null;
     const paid = await pool.query("SELECT COUNT(*) as cnt FROM users WHERE referred_by = $1 AND referral_paid = TRUE", [uid]);
     const pending = await pool.query("SELECT COUNT(*) as cnt FROM users WHERE referred_by = $1 AND referral_paid = FALSE", [uid]);
@@ -308,19 +298,19 @@ app.get("/referral/:userId", async (req, res) => {
 app.get("/leaderboard", async (req, res) => {
   try {
     await checkWeeklyReset();
-    const top = await pool.query("SELECT user_id, first_name, weekly_spins FROM users WHERE weekly_spins > 0 ORDER BY weekly_spins DESC LIMIT 10");
+    const top = await pool.query("SELECT user_id, first_name, weekly_spins FROM users WHERE COALESCE(weekly_spins, 0) > 0 ORDER BY weekly_spins DESC LIMIT 10");
     const state = await pool.query("SELECT week_start FROM leaderboard_state WHERE id = 1");
     const weekStart = state.rows[0] ? new Date(state.rows[0].week_start) : new Date();
     const nextReset = new Date(weekStart.getTime() + WEEK_MS);
     const remaining = Math.max(0, Math.floor((nextReset - new Date()) / 1000));
-    const participants = await pool.query("SELECT COUNT(*) as cnt FROM users WHERE weekly_spins > 0");
+    const participants = await pool.query("SELECT COUNT(*) as cnt FROM users WHERE COALESCE(weekly_spins, 0) > 0");
     res.json({
       ok: true,
       leaderboard: top.rows.map((r, i) => ({
         rank: i + 1,
         userId: r.user_id,
         name: r.first_name || ("User_" + String(r.user_id).slice(-4)),
-        spins: r.weekly_spins
+        spins: r.weekly_spins || 0
       })),
       remaining,
       minParticipants: MIN_PARTICIPANTS,
@@ -367,11 +357,7 @@ app.post("/claim-task", async (req, res) => {
       const row = info.rows[0] || { spins: 0, remaining: 0 };
       let remaining = row.remaining ? Math.ceil(Number(row.remaining)) : 0;
       if (remaining < 0) remaining = 0;
-      return res.json({
-        ok: false,
-        error: row.spins < 7 ? "Потрібно 7 прокрутів" : "Нагорода ще не готова",
-        spins: row.spins || 0, remaining
-      });
+      return res.json({ ok: false, error: row.spins < 7 ? "Потрібно 7 прокрутів" : "Нагорода ще не готова", spins: row.spins || 0, remaining });
     }
     const row = r.rows[0];
     let remaining = row.remaining ? Math.ceil(Number(row.remaining)) : 0;
