@@ -16,7 +16,7 @@ app.use((req, res, next) => {
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const DATABASE_URL = process.env.DATABASE_URL;
 const ADMIN_ID = 8778610229;
-const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@rodon_official";
+const CHANNEL_USERNAME = "@rodon_official"; // жорстко зафіксовано
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PARTICIPANTS = 3;
 const PROMO_REWARD = 15;
@@ -171,16 +171,21 @@ function generatePromoCode(dateStr) {
 }
 
 async function generateTodayPromo(forcePost) {
-  if (!pool) return;
+  if (!pool) return { ok: false, error: "DB missing" };
   try {
     const now = new Date();
     const parts = getKyivParts(now);
     const hour = Number(parts.hour);
-    if (!forcePost && hour < PROMO_HOUR_KYIV) return;
+    if (!forcePost && hour < PROMO_HOUR_KYIV) return { ok: false, skipped: true, error: "Ще не 12:00 за Києвом" };
 
     const dateStr = getKyivDateString(now);
-    const existing = await pool.query("SELECT * FROM promo_codes WHERE valid_date = $1", [dateStr]);
-    if (existing.rows.length > 0) return;
+    if (forcePost) {
+      await pool.query("DELETE FROM promo_activations WHERE code_id IN (SELECT id FROM promo_codes WHERE valid_date = $1)", [dateStr]);
+      await pool.query("DELETE FROM promo_codes WHERE valid_date = $1", [dateStr]);
+    } else {
+      const existing = await pool.query("SELECT * FROM promo_codes WHERE valid_date = $1", [dateStr]);
+      if (existing.rows.length > 0) return { ok: true, already: true, code: existing.rows[0].code };
+    }
 
     const code = generatePromoCode(dateStr);
     await pool.query(
@@ -201,15 +206,14 @@ async function generateTodayPromo(forcePost) {
           inline_keyboard: [[{ text: "🎰 Відкрити гру", url: `https://t.me/${botUsername}?start=promo` }]]
         };
       }
-      try {
-        await bot.sendMessage(CHANNEL_USERNAME, text, opts);
-        console.log("Promo posted:", code, "to", CHANNEL_USERNAME);
-      } catch (e) {
-        console.error("Promo post error:", e.message);
-      }
+      await bot.sendMessage(CHANNEL_USERNAME, text, opts);
+      console.log("Promo posted:", code, "to", CHANNEL_USERNAME);
+      return { ok: true, code };
     }
+    return { ok: false, error: "bot not initialized" };
   } catch (e) {
     console.error("Promo generate error:", e.message);
+    return { ok: false, error: e.message };
   }
 }
 setInterval(() => generateTodayPromo(false), 60 * 1000);
@@ -292,8 +296,12 @@ if (BOT_TOKEN) {
 
   bot.onText(/\/newpromo/, async (msg) => {
     if (msg.from.id !== ADMIN_ID) return;
-    await generateTodayPromo(true);
-    bot.sendMessage(msg.chat.id, "Спроба згенерувати промокод виконана (див. канал @rodon_official).");
+    const res = await generateTodayPromo(true);
+    if (res.ok) {
+      bot.sendMessage(msg.chat.id, `✅ Промокод опубліковано в @rodon_official:\n\`${res.code}\``, { parse_mode: "Markdown" });
+    } else {
+      bot.sendMessage(msg.chat.id, `❌ Не вдалося опублікувати промокод: ${res.error || "невідомо"}`);
+    }
   });
 }
 
