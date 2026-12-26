@@ -32,9 +32,13 @@ async function initDb() {
     await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
         user_id BIGINT PRIMARY KEY,
-        balance INTEGER NOT NULL DEFAULT 0
+        balance INTEGER NOT NULL DEFAULT 0,
+        spins INTEGER NOT NULL DEFAULT 0,
+        last_claim TIMESTAMPTZ
       )
     `);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS spins INTEGER NOT NULL DEFAULT 0`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_claim TIMESTAMPTZ`);
     console.log("DB ready");
   } catch (e) {
     console.error("DB init error:", e.message);
@@ -51,13 +55,15 @@ async function getBalance(userId) {
 async function changeBalance(userId, delta) {
   if (!pool) return 0;
   const res = await pool.query(
-    `INSERT INTO users (user_id, balance) VALUES ($1, $2)
+    `INSERT INTO users (user_id, balance, spins)
+     VALUES ($1, GREATEST(0, $2), CASE WHEN $2 < 0 THEN 1 ELSE 0 END)
      ON CONFLICT (user_id) DO UPDATE
-     SET balance = GREATEST(0, users.balance + EXCLUDED.balance)
-     RETURNING balance`,
+     SET balance = GREATEST(0, users.balance + $2),
+         spins = CASE WHEN $2 < 0 THEN users.spins + 1 ELSE users.spins END
+     RETURNING balance, spins`,
     [Number(userId), Number(delta)]
   );
-  return res.rows[0].balance;
+  return res.rows[0] ? res.rows[0].balance : 0;
 }
 
 let bot = null;
@@ -72,6 +78,26 @@ if (BOT_TOKEN) {
       console.log("Payment success:", payload.userId, payload.amount, "new balance:", newBal);
     } catch (e) {
       console.error("Payment error:", e.message);
+    }
+  });
+
+  // /start — показує баланс бота
+  bot.onText(/\/start/, async (msg) => {
+    try {
+      const result = await bot._request("getMyStarBalance", {});
+      bot.sendMessage(msg.chat.id, `👋 Привіт! Баланс бота: ⭐️ ${result.amount} Stars`);
+    } catch (err) {
+      bot.sendMessage(msg.chat.id, "Не вдалося отримати баланс бота: " + err.message);
+    }
+  });
+
+  // /stars — теж показує баланс бота
+  bot.onText(/\/stars/, async (msg) => {
+    try {
+      const result = await bot._request("getMyStarBalance", {});
+      bot.sendMessage(msg.chat.id, "⭐️ Баланс бота: " + result.amount + " Stars");
+    } catch (err) {
+      bot.sendMessage(msg.chat.id, "Помилка: " + err.message);
     }
   });
 }
@@ -140,6 +166,76 @@ app.post("/update-balance", async (req, res) => {
     if (!userId || typeof delta !== "number") return res.json({ ok: false, error: "Invalid params" });
     const bal = await changeBalance(userId, delta);
     res.json({ ok: true, balance: bal });
+  } catch (err) {
+    res.json({ ok: false, error: err.message });
+  }
+});
+
+// --- ЗАВДАННЯ ---
+app.get("/tasks/:userId", async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    const r = await pool.query(
+      `SELECT spins, last_claim,
+              EXTRACT(EPOCH FROM (last_claim + interval '24 hours' - NOW())) AS remaining
+       FROM users WHERE user_id = $1`,
+      [userId]
+    );
+    const row = r.rows[0];
+    const spins = row ? row.spins : 0;
+    let remaining = row && row.remaining ? Math.ceil(Number(row.remaining)) : 0;
+    if (remaining < 0) remaining = 0;
+    const canClaim = spins >= 7 && remaining === 0;
+    res.json({ ok: true, spins, remaining, canClaim });
+  } catch (err) {
+    res.json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/claim-task", async (req, res) => {
+  try {
+    const { userId } = req.body;
+    if (!userId) return res.json({ ok: false, error: "Missing userId" });
+    const reward = Math.floor(Math.random() * 6) + 5; // 5..10
+    const r = await pool.query(
+      `UPDATE users
+       SET spins = spins - 7,
+           balance = balance + $2,
+           last_claim = NOW()
+       WHERE user_id = $1
+         AND spins >= 7
+         AND (last_claim IS NULL OR last_claim <= NOW() - interval '24 hours')
+       RETURNING balance, spins,
+                 EXTRACT(EPOCH FROM (last_claim + interval '24 hours' - NOW())) AS remaining`,
+      [Number(userId), reward]
+    );
+    if (r.rows.length === 0) {
+      const info = await pool.query(
+        `SELECT spins,
+                EXTRACT(EPOCH FROM (last_claim + interval '24 hours' - NOW())) AS remaining
+         FROM users WHERE user_id = $1`,
+        [Number(userId)]
+      );
+      const row = info.rows[0] || { spins: 0, remaining: 0 };
+      let remaining = row.remaining ? Math.ceil(Number(row.remaining)) : 0;
+      if (remaining < 0) remaining = 0;
+      return res.json({
+        ok: false,
+        error: row.spins < 7 ? "Потрібно 7 прокрутів" : "Нагорода ще не готова",
+        spins: row.spins || 0,
+        remaining
+      });
+    }
+    const row = r.rows[0];
+    let remaining = row.remaining ? Math.ceil(Number(row.remaining)) : 0;
+    if (remaining < 0) remaining = 0;
+    res.json({
+      ok: true,
+      reward,
+      balance: row.balance,
+      spins: row.spins,
+      remaining
+    });
   } catch (err) {
     res.json({ ok: false, error: err.message });
   }
