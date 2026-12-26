@@ -15,6 +15,7 @@ app.use((req, res, next) => {
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const DATABASE_URL = process.env.DATABASE_URL;
+const ADMIN_ID = 8778610229; // твій Telegram ID
 
 let pool = null;
 if (DATABASE_URL) {
@@ -81,18 +82,23 @@ if (BOT_TOKEN) {
     }
   });
 
-  // /start — показує баланс бота
+  // /start — баланс бота бачить лише адмін
   bot.onText(/\/start/, async (msg) => {
-    try {
-      const result = await bot._request("getMyStarBalance", {});
-      bot.sendMessage(msg.chat.id, `👋 Привіт! Баланс бота: ⭐️ ${result.amount} Stars`);
-    } catch (err) {
-      bot.sendMessage(msg.chat.id, "Не вдалося отримати баланс бота: " + err.message);
+    if (msg.from.id === ADMIN_ID) {
+      try {
+        const result = await bot._request("getMyStarBalance", {});
+        bot.sendMessage(msg.chat.id, `👋 Привіт, адмін! Баланс бота: ⭐️ ${result.amount} Stars`);
+      } catch (err) {
+        bot.sendMessage(msg.chat.id, "Не вдалося отримати баланс бота: " + err.message);
+      }
+    } else {
+      bot.sendMessage(msg.chat.id, "👋 Привіт! Натисни кнопку «Open» знизу, щоб відкрити гру 🎰");
     }
   });
 
-  // /stars — теж показує баланс бота
+  // /stars — тільки для адміна
   bot.onText(/\/stars/, async (msg) => {
+    if (msg.from.id !== ADMIN_ID) return;
     try {
       const result = await bot._request("getMyStarBalance", {});
       bot.sendMessage(msg.chat.id, "⭐️ Баланс бота: " + result.amount + " Stars");
