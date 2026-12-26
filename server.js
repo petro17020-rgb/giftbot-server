@@ -16,7 +16,7 @@ app.use((req, res, next) => {
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const DATABASE_URL = process.env.DATABASE_URL;
 const ADMIN_ID = 8778610229;
-const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@rodon";
+const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@rodon_official";
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PARTICIPANTS = 3;
 const PROMO_REWARD = 15;
@@ -148,7 +148,7 @@ async function checkWeeklyReset() {
           try {
             await bot.sendMessage(
               top.rows[i].user_id,
-              `🏆 Ти зайняв ${i + 1} місце в тижневому лідерборді Random Gift!\nНагорода: +${rewards[i]} ⭐️`
+              `🏆 Ти зайняв ${i + 1} місце в тижневому лідерборді Rodon!\nНагорода: +${rewards[i]} ⭐️`
             );
           } catch (e) {}
         }
@@ -164,7 +164,7 @@ setInterval(checkWeeklyReset, 60 * 60 * 1000);
 
 // --- ЩОДЕННИЙ ПРОМОКОД ---
 function generatePromoCode(dateStr) {
-  const d = dateStr.slice(8, 10) + dateStr.slice(5, 7); // DDMM
+  const d = dateStr.slice(8, 10) + dateStr.slice(5, 7);
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const rnd = chars[Math.floor(Math.random() * chars.length)] + chars[Math.floor(Math.random() * chars.length)];
   return `RODON${d}${rnd}`;
@@ -293,7 +293,7 @@ if (BOT_TOKEN) {
   bot.onText(/\/newpromo/, async (msg) => {
     if (msg.from.id !== ADMIN_ID) return;
     await generateTodayPromo(true);
-    bot.sendMessage(msg.chat.id, "Спроба згенерувати промокод виконана (див. канал).");
+    bot.sendMessage(msg.chat.id, "Спроба згенерувати промокод виконана (див. канал @rodon_official).");
   });
 }
 
@@ -314,7 +314,7 @@ app.post("/send-gift", async (req, res) => {
     const { userId, giftId, text } = req.body;
     if (!userId || !giftId) return res.json({ ok: false, error: "Missing params" });
     const result = await bot._request("sendGift", {
-      user_id: Number(userId), gift_id: giftId, text: text || "Твій виграш із Random Gift! 🎉"
+      user_id: Number(userId), gift_id: giftId, text: text || "Твій виграш із Rodon! 🎉"
     });
     res.json({ ok: true, result });
   } catch (err) { res.json({ ok: false, error: err.message }); }
@@ -536,7 +536,6 @@ app.post("/activate-promo", async (req, res) => {
 
     if (!bot) return res.json({ ok: false, error: "BOT_TOKEN missing" });
 
-    // 1. Перевірка підписки на канал
     try {
       const member = await bot.getChatMember(CHANNEL_USERNAME, uid);
       const okStatus = ["member", "administrator", "creator"].includes(member.status) || (member.status === "restricted" && member.is_member);
@@ -554,11 +553,10 @@ app.post("/activate-promo", async (req, res) => {
         ok: false,
         needSubscribe: true,
         channelUrl: "https://t.me/" + CHANNEL_USERNAME.replace("@", ""),
-        error: "Не вдалося перевірити підписку на канал. Переконайся, що бот адмін @rodon."
+        error: "Не вдалося перевірити підписку на канал. Переконайся, що бот адмін @rodon_official."
       });
     }
 
-    // 2. Знайти код
     const codeRes = await pool.query(
       "SELECT * FROM promo_codes WHERE code = $1 AND is_active = TRUE AND expires_at > NOW()",
       [cleanCode]
@@ -568,12 +566,10 @@ app.post("/activate-promo", async (req, res) => {
     }
     const promo = codeRes.rows[0];
 
-    // 3. Ліміт активацій
     if (promo.used_count >= promo.max_activations) {
       return res.json({ ok: false, error: "Ліміт активацій вичерпано (3/3)" });
     }
 
-    // 4. Чи вже активував цей користувач сьогодні
     const already = await pool.query(
       `SELECT 1 FROM promo_activations pa
        JOIN promo_codes pc ON pc.id = pa.code_id
@@ -584,7 +580,6 @@ app.post("/activate-promo", async (req, res) => {
       return res.json({ ok: false, error: "Ти вже активував промокод сьогодні" });
     }
 
-    // 5. Нарахувати
     await pool.query("INSERT INTO users (user_id, balance, spins, weekly_spins) VALUES ($1, 0, 0, 0) ON CONFLICT (user_id) DO NOTHING", [uid]);
     const upd = await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2 RETURNING balance", [promo.reward, uid]);
     await pool.query("UPDATE promo_codes SET used_count = used_count + 1 WHERE id = $1", [promo.id]);
