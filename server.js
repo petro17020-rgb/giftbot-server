@@ -26,15 +26,6 @@ let pool = null;
 let bot = null;
 let botUsername = null;
 
-async function notifyAdmin(text) {
-  if (!bot || !ADMIN_ID) return;
-  try {
-    await bot.sendMessage(ADMIN_ID, text, { parse_mode: "HTML" });
-  } catch (e) {
-    console.error("notifyAdmin error:", e.message);
-  }
-}
-
 if (DATABASE_URL) {
   pool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
 } else {
@@ -182,28 +173,20 @@ async function checkWeeklyReset() {
 
     if (count >= MIN_PARTICIPANTS) {
       const top = await pool.query(
-        "SELECT user_id, first_name, weekly_spins FROM users WHERE COALESCE(weekly_spins, 0) > 0 ORDER BY weekly_spins DESC LIMIT 3"
+        "SELECT user_id, weekly_spins FROM users WHERE COALESCE(weekly_spins, 0) > 0 ORDER BY weekly_spins DESC LIMIT 3"
       );
       const rewards = [30, 20, 15];
-      let adminSummary = `🏆 <b>Тижневий лідерборд завершено!</b>\n\n`;
       for (let i = 0; i < top.rows.length; i++) {
-        const r = top.rows[i];
-        await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2", [rewards[i], r.user_id]);
-        const place = i === 0 ? "🥇" : i === 1 ? "🥈" : "🥉";
-        const name = r.first_name ? r.first_name : ("ID " + r.user_id);
-        adminSummary += `${place} ${name} (<code>${r.user_id}</code>) — ${r.weekly_spins} прокрутів → +${rewards[i]} ⭐️\n`;
+        await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2", [rewards[i], top.rows[i].user_id]);
         if (bot) {
           try {
             await bot.sendMessage(
-              r.user_id,
+              top.rows[i].user_id,
               `🏆 Ти зайняв ${i + 1} місце в тижневому лідерборді Rodon!\nНагорода: +${rewards[i]} ⭐️`
             );
           } catch (e) {}
         }
       }
-      await notifyAdmin(adminSummary);
-    } else {
-      await notifyAdmin(`🏆 Тижневий лідерборд завершено.\nУчасників: ${count} (потрібно мінімум ${MIN_PARTICIPANTS}). Виплат не було.`);
     }
     await pool.query("UPDATE users SET weekly_spins = 0");
     await pool.query("UPDATE leaderboard_state SET week_start = NOW() WHERE id = 1");
@@ -224,6 +207,7 @@ async function ensurePeriodPromo() {
     );
     if (existing.rows.length > 0) return;
 
+    // Деактивуємо старі коди
     await pool.query("UPDATE deposit_promos SET is_active = FALSE WHERE is_active = TRUE");
 
     const bonusOptions = [15, 20, 25, 30];
@@ -307,18 +291,6 @@ if (BOT_TOKEN) {
       }
 
       console.log("Payment:", uid, "paid:", amt, "bonus:", bonus, "total:", total);
-
-      const payer = msg.from || {};
-      const payerName = payer.username ? "@" + payer.username : (payer.first_name || "Гравець");
-      const payerId = payer.id || uid;
-      let adminText = `💳 <b>Нове поповнення!</b>\n\n`;
-      adminText += `👤 ${payerName}\n🆔 <code>${payerId}</code>\n`;
-      adminText += `💰 Сплатив: ${amt} ⭐️\n`;
-      if (bonus > 0) {
-        adminText += `🎟️ Промокод: +${bonusPercent}% → +${bonus} ⭐️ бонус\n`;
-      }
-      adminText += `📊 Нараховано: ${total} ⭐️`;
-      await notifyAdmin(adminText);
 
       if (bot) {
         try {
@@ -520,14 +492,6 @@ app.post("/send-gift", async (req, res) => {
     });
 
     await pool.query("UPDATE prizes_won SET status = 'withdrawn' WHERE id = $1", [prize.id]);
-
-    const winnerName = authUser.username ? "@" + authUser.username : (authUser.first_name || "Гравець");
-    await notifyAdmin(
-      `🎁 <b>Вивід подарунка!</b>\n\n` +
-      `👤 ${winnerName}\n🆔 <code>${uid}</code>\n` +
-      `🎀 ${prize.emoji} ${prize.label} (${prize.price} ⭐️)`
-    );
-
     res.json({ ok: true, result });
   } catch (err) {
     console.error("sendGift error:", err.message);
