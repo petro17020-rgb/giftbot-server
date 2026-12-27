@@ -35,7 +35,6 @@ if (DATABASE_URL) {
   console.error("DATABASE_URL is missing");
 }
 
-// --- ПЕРЕВІРКА INITDATA ВІД TELEGRAM ---
 function verifyInitData(initData) {
   if (!initData || !BOT_TOKEN) return null;
   try {
@@ -199,7 +198,6 @@ async function checkWeeklyReset() {
 }
 setInterval(checkWeeklyReset, 60 * 60 * 1000);
 
-// --- ЩОДЕННИЙ ПРОМОКОД ---
 function generatePromoCode(dateStr) {
   const d = dateStr.slice(8, 10) + dateStr.slice(5, 7);
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -232,12 +230,13 @@ async function generateTodayPromo(forcePost) {
     );
 
     if (bot) {
+      const safeUsername = botUsername || "random_start_bot";
       const text =
-        `🎟️ Промокод дня: \`${code}\`\n` +
+        `🎟️ Промокод дня: <code>${code}</code>\n` +
         `🎁 Нагорода: ${PROMO_REWARD} ⭐️\n` +
         `⚡️ Тільки перші ${PROMO_MAX_ACTIVATIONS} активації!\n` +
-        `👉 Активувати в боті: @${botUsername || "random_start_bot"}`;
-      const opts = { parse_mode: "Markdown" };
+        `👉 Активувати в боті: <a href="https://t.me/${safeUsername}">@${safeUsername}</a>`;
+      const opts = { parse_mode: "HTML", disable_web_page_preview: true };
       if (botUsername) {
         opts.reply_markup = {
           inline_keyboard: [[{ text: "🎰 Відкрити гру", url: `https://t.me/${botUsername}?start=promo` }]]
@@ -339,7 +338,7 @@ if (BOT_TOKEN) {
     if (msg.from.id !== ADMIN_ID) return;
     const res = await generateTodayPromo(true);
     if (res.ok) {
-      bot.sendMessage(msg.chat.id, `✅ Промокод опубліковано в @rodon_official:\n\`${res.code}\``, { parse_mode: "Markdown" });
+      bot.sendMessage(msg.chat.id, `✅ Промокод опубліковано в @rodon_official:\n<code>${res.code}</code>`, { parse_mode: "HTML" });
     } else {
       bot.sendMessage(msg.chat.id, `❌ Не вдалося опублікувати промокод: ${res.error || "невідомо"}`);
     }
@@ -357,7 +356,6 @@ app.get("/available-gifts", async (req, res) => {
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
-// --- СЕРВЕРНА РУЛЕТКА ---
 const SPIN_PRIZES = [
   { emoji: "💗", label: "Серце", chance: 50, price: 15, color: "#ff66b3" },
   { emoji: "🌹", label: "Роза", chance: 40, price: 25, color: "#ff4d4d" },
@@ -408,7 +406,6 @@ app.post("/spin", async (req, res) => {
 
     const row = upd.rows[0];
 
-    // Реферальний бонус за перший прокрут
     if (row.referred_by && !row.referral_paid) {
       await pool.query("UPDATE users SET balance = balance + 10 WHERE user_id = $1", [row.referred_by]);
       await pool.query("UPDATE users SET referral_paid = TRUE WHERE user_id = $1", [uid]);
@@ -524,7 +521,6 @@ app.post("/user-info", async (req, res) => {
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
-// Забороняємо прямий баланс-хак
 app.post("/update-balance", (req, res) => {
   res.status(403).json({ ok: false, error: "Заборонено. Використовуйте /spin" });
 });
@@ -622,7 +618,6 @@ app.post("/claim-task", async (req, res) => {
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
-// --- ПРОМОКОДИ ---
 app.get("/promo-stats/:userId", async (req, res) => {
   try {
     const authUser = requireAuth(req, res);
