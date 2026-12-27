@@ -20,14 +20,20 @@ const ADMIN_ID = 8778610229;
 const CHANNEL_USERNAME = "@rodon_official";
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PARTICIPANTS = 3;
-const PROMO_REWARD = 15;
-const PROMO_MAX_ACTIVATIONS = 3;
-const PROMO_HOUR_KYIV = 12;
 const SPIN_COST = 40;
 
 let pool = null;
 let bot = null;
 let botUsername = null;
+
+async function notifyAdmin(text) {
+  if (!bot || !ADMIN_ID) return;
+  try {
+    await bot.sendMessage(ADMIN_ID, text, { parse_mode: "HTML" });
+  } catch (e) {
+    console.error("notifyAdmin error:", e.message);
+  }
+}
 
 if (DATABASE_URL) {
   pool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
@@ -84,9 +90,11 @@ function getKyivParts(d = new Date()) {
   return parts;
 }
 
-function getKyivDateString(d = new Date()) {
-  const p = getKyivParts(d);
-  return `${p.year}-${p.month}-${p.day}`;
+function getKyivPeriodKey(d = new Date()) {
+  const parts = getKyivParts(d);
+  const hour = Number(parts.hour);
+  const period = hour < 12 ? "A" : "B";
+  return `${parts.year}-${parts.month}-${parts.day}-${period}`;
 }
 
 async function initDb() {
@@ -116,28 +124,6 @@ async function initDb() {
     await pool.query(`INSERT INTO leaderboard_state (id, week_start) VALUES (1, NOW()) ON CONFLICT (id) DO NOTHING`);
 
     await pool.query(`
-      CREATE TABLE IF NOT EXISTS promo_codes (
-        id SERIAL PRIMARY KEY,
-        code TEXT UNIQUE NOT NULL,
-        reward INTEGER NOT NULL DEFAULT 15,
-        max_activations INTEGER NOT NULL DEFAULT 3,
-        used_count INTEGER NOT NULL DEFAULT 0,
-        valid_date TEXT NOT NULL,
-        expires_at TIMESTAMPTZ NOT NULL,
-        is_active BOOLEAN NOT NULL DEFAULT TRUE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS promo_activations (
-        id SERIAL PRIMARY KEY,
-        code_id INTEGER NOT NULL REFERENCES promo_codes(id),
-        user_id BIGINT NOT NULL,
-        activated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        UNIQUE(code_id, user_id)
-      )
-    `);
-    await pool.query(`
       CREATE TABLE IF NOT EXISTS prizes_won (
         id SERIAL PRIMARY KEY,
         user_id BIGINT NOT NULL,
@@ -146,6 +132,27 @@ async function initDb() {
         price INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS deposit_promos (
+        id SERIAL PRIMARY KEY,
+        code TEXT UNIQUE NOT NULL,
+        bonus_percent INTEGER NOT NULL,
+        period_key TEXT NOT NULL,
+        valid_until TIMESTAMPTZ NOT NULL,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS deposit_promo_uses (
+        id SERIAL PRIMARY KEY,
+        code_id INTEGER NOT NULL REFERENCES deposit_promos(id),
+        user_id BIGINT NOT NULL,
+        used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE(code_id, user_id)
       )
     `);
     console.log("DB ready");
@@ -175,20 +182,28 @@ async function checkWeeklyReset() {
 
     if (count >= MIN_PARTICIPANTS) {
       const top = await pool.query(
-        "SELECT user_id, weekly_spins FROM users WHERE COALESCE(weekly_spins, 0) > 0 ORDER BY weekly_spins DESC LIMIT 3"
+        "SELECT user_id, first_name, weekly_spins FROM users WHERE COALESCE(weekly_spins, 0) > 0 ORDER BY weekly_spins DESC LIMIT 3"
       );
       const rewards = [30, 20, 15];
+      let adminSummary = `🏆 <b>Тижневий лідерборд завершено!</b>\n\n`;
       for (let i = 0; i < top.rows.length; i++) {
-        await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2", [rewards[i], top.rows[i].user_id]);
+        const r = top.rows[i];
+        await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2", [rewards[i], r.user_id]);
+        const place = i === 0 ? "🥇" : i === 1 ? "🥈" : "🥉";
+        const name = r.first_name ? r.first_name : ("ID " + r.user_id);
+        adminSummary += `${place} ${name} (<code>${r.user_id}</code>) — ${r.weekly_spins} прокрутів → +${rewards[i]} ⭐️\n`;
         if (bot) {
           try {
             await bot.sendMessage(
-              top.rows[i].user_id,
+              r.user_id,
               `🏆 Ти зайняв ${i + 1} місце в тижневому лідерборді Rodon!\nНагорода: +${rewards[i]} ⭐️`
             );
           } catch (e) {}
         }
       }
+      await notifyAdmin(adminSummary);
+    } else {
+      await notifyAdmin(`🏆 Тижневий лідерборд завершено.\nУчасників: ${count} (потрібно мінімум ${MIN_PARTICIPANTS}). Виплат не було.`);
     }
     await pool.query("UPDATE users SET weekly_spins = 0");
     await pool.query("UPDATE leaderboard_state SET week_start = NOW() WHERE id = 1");
@@ -198,61 +213,59 @@ async function checkWeeklyReset() {
 }
 setInterval(checkWeeklyReset, 60 * 60 * 1000);
 
-function generatePromoCode(dateStr) {
-  const d = dateStr.slice(8, 10) + dateStr.slice(5, 7);
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const rnd = chars[Math.floor(Math.random() * chars.length)] + chars[Math.floor(Math.random() * chars.length)];
-  return `RODON${d}${rnd}`;
-}
-
-async function generateTodayPromo(forcePost) {
-  if (!pool) return { ok: false, error: "DB missing" };
+// --- ПРОМОКОДИ НА ПОПОВНЕННЯ (кожні 12 годин за Києвом) ---
+async function ensurePeriodPromo() {
+  if (!pool) return;
   try {
-    const now = new Date();
-    const parts = getKyivParts(now);
-    const hour = Number(parts.hour);
-    if (!forcePost && hour < PROMO_HOUR_KYIV) return { ok: false, skipped: true, error: "Ще не 12:00 за Києвом" };
+    const key = getKyivPeriodKey();
+    const existing = await pool.query(
+      "SELECT * FROM deposit_promos WHERE period_key = $1 AND is_active = TRUE",
+      [key]
+    );
+    if (existing.rows.length > 0) return;
 
-    const dateStr = getKyivDateString(now);
-    if (forcePost) {
-      await pool.query("DELETE FROM promo_activations WHERE code_id IN (SELECT id FROM promo_codes WHERE valid_date = $1)", [dateStr]);
-      await pool.query("DELETE FROM promo_codes WHERE valid_date = $1", [dateStr]);
-    } else {
-      const existing = await pool.query("SELECT * FROM promo_codes WHERE valid_date = $1", [dateStr]);
-      if (existing.rows.length > 0) return { ok: true, already: true, code: existing.rows[0].code };
-    }
+    await pool.query("UPDATE deposit_promos SET is_active = FALSE WHERE is_active = TRUE");
 
-    const code = generatePromoCode(dateStr);
+    const bonusOptions = [15, 20, 25, 30];
+    const bonusPercent = bonusOptions[Math.floor(Math.random() * bonusOptions.length)];
+    const parts = getKyivParts();
+    const ddmm = parts.day + parts.month;
+    const period = Number(parts.hour) < 12 ? "A" : "B";
+    const rnd = Math.floor(10 + Math.random() * 90);
+    const code = `RODON${ddmm}${period}${rnd}`;
+
+    const validUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
     await pool.query(
-      `INSERT INTO promo_codes (code, reward, max_activations, valid_date, expires_at)
-       VALUES ($1, $2, $3, $4, NOW() + interval '24 hours')`,
-      [code, PROMO_REWARD, PROMO_MAX_ACTIVATIONS, dateStr]
+      "INSERT INTO deposit_promos (code, bonus_percent, period_key, valid_until, is_active) VALUES ($1, $2, $3, $4, TRUE)",
+      [code, bonusPercent, key, validUntil]
     );
 
     if (bot) {
-      const safeUsername = botUsername || "random_start_bot";
       const text =
-        `🎟️ Промокод дня: <code>${code}</code>\n` +
-        `🎁 Нагорода: ${PROMO_REWARD} ⭐️\n` +
-        `⚡️ Тільки перші ${PROMO_MAX_ACTIVATIONS} активації!\n` +
-        `👉 Активувати в боті: <a href="https://t.me/${safeUsername}">@${safeUsername}</a>`;
-      const opts = { parse_mode: "HTML", disable_web_page_preview: true };
+        `💎 <b>Промокод на бонус до поповнення!</b>\n\n` +
+        `🎁 Бонус: <b>+${bonusPercent}%</b> до будь-якого поповнення\n` +
+        `📝 Код: <code>${code}</code>\n` +
+        `⏰ Дійсний до наступного промокоду (12 годин)\n\n` +
+        `👉 Введи його у розділі «💎 Поповнити» в боті та отримай бонус!`;
+      const opts = { parse_mode: "HTML" };
       if (botUsername) {
         opts.reply_markup = {
-          inline_keyboard: [[{ text: "🎰 Відкрити гру", url: `https://t.me/${botUsername}?start=promo` }]]
+          inline_keyboard: [[{ text: "💎 Поповнити", url: `https://t.me/${botUsername}?start=topup` }]]
         };
       }
-      await bot.sendMessage(CHANNEL_USERNAME, text, opts);
-      console.log("Promo posted:", code, "to", CHANNEL_USERNAME);
-      return { ok: true, code };
+      try {
+        await bot.sendMessage(CHANNEL_USERNAME, text, opts);
+        console.log("Deposit promo posted:", code, "+" + bonusPercent + "%");
+      } catch (e) {
+        console.error("Promo post error:", e.message);
+      }
     }
-    return { ok: false, error: "bot not initialized" };
   } catch (e) {
-    console.error("Promo generate error:", e.message);
-    return { ok: false, error: e.message };
+    console.error("ensurePeriodPromo error:", e.message);
   }
 }
-setInterval(() => generateTodayPromo(false), 60 * 1000);
+setInterval(ensurePeriodPromo, 60 * 1000);
 
 if (BOT_TOKEN) {
   bot = new TelegramBot(BOT_TOKEN, { polling: true });
@@ -263,7 +276,7 @@ if (BOT_TOKEN) {
       const me = await bot.getMe();
       botUsername = me.username;
       console.log("Bot username:", botUsername);
-      setTimeout(() => generateTodayPromo(false), 5000);
+      setTimeout(ensurePeriodPromo, 5000);
     } catch (e) {
       console.error("getMe error:", e.message);
     }
@@ -274,9 +287,48 @@ if (BOT_TOKEN) {
       const payload = JSON.parse(msg.successful_payment.invoice_payload);
       const uid = Number(payload.userId);
       const amt = Number(payload.amount);
+      let bonusPercent = 0;
+      let promoId = null;
+      if (payload.promoId && payload.bonusPercent) {
+        bonusPercent = Number(payload.bonusPercent);
+        promoId = Number(payload.promoId);
+      }
+      const bonus = bonusPercent > 0 ? Math.round(amt * bonusPercent / 100) : 0;
+      const total = amt + bonus;
+
       await pool.query("INSERT INTO users (user_id, balance, spins, weekly_spins) VALUES ($1, 0, 0, 0) ON CONFLICT (user_id) DO NOTHING", [uid]);
-      await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2", [amt, uid]);
-      console.log("Payment success:", uid, amt);
+      await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2", [total, uid]);
+
+      if (promoId) {
+        await pool.query(
+          "INSERT INTO deposit_promo_uses (code_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+          [promoId, uid]
+        );
+      }
+
+      console.log("Payment:", uid, "paid:", amt, "bonus:", bonus, "total:", total);
+
+      const payer = msg.from || {};
+      const payerName = payer.username ? "@" + payer.username : (payer.first_name || "Гравець");
+      const payerId = payer.id || uid;
+      let adminText = `💳 <b>Нове поповнення!</b>\n\n`;
+      adminText += `👤 ${payerName}\n🆔 <code>${payerId}</code>\n`;
+      adminText += `💰 Сплатив: ${amt} ⭐️\n`;
+      if (bonus > 0) {
+        adminText += `🎟️ Промокод: +${bonusPercent}% → +${bonus} ⭐️ бонус\n`;
+      }
+      adminText += `📊 Нараховано: ${total} ⭐️`;
+      await notifyAdmin(adminText);
+
+      if (bot) {
+        try {
+          if (bonus > 0) {
+            await bot.sendMessage(uid, `✅ Оплата успішна!\n\n💳 Сплачено: ${amt} ⭐️\n🎁 Бонус за промокод: +${bonus} ⭐️ (+${bonusPercent}%)\n\n💰 Разом на баланс: ${total} ⭐️`);
+          } else {
+            await bot.sendMessage(uid, `✅ Оплата успішна!\n\n💰 Нараховано: ${total} ⭐️`);
+          }
+        } catch (e) {}
+      }
     } catch (e) {
       console.error("Payment error:", e.message);
     }
@@ -334,14 +386,11 @@ if (BOT_TOKEN) {
     }
   });
 
-  bot.onText(/\/newpromo/, async (msg) => {
+  bot.onText(/\/newtopup/, async (msg) => {
     if (msg.from.id !== ADMIN_ID) return;
-    const res = await generateTodayPromo(true);
-    if (res.ok) {
-      bot.sendMessage(msg.chat.id, `✅ Промокод опубліковано в @rodon_official:\n<code>${res.code}</code>`, { parse_mode: "HTML" });
-    } else {
-      bot.sendMessage(msg.chat.id, `❌ Не вдалося опублікувати промокод: ${res.error || "невідомо"}`);
-    }
+    await pool.query("UPDATE deposit_promos SET is_active = FALSE WHERE is_active = TRUE");
+    await ensurePeriodPromo();
+    bot.sendMessage(msg.chat.id, "Спроба створити новий промокод виконана (див. канал @rodon_official).");
   });
 }
 
@@ -471,6 +520,14 @@ app.post("/send-gift", async (req, res) => {
     });
 
     await pool.query("UPDATE prizes_won SET status = 'withdrawn' WHERE id = $1", [prize.id]);
+
+    const winnerName = authUser.username ? "@" + authUser.username : (authUser.first_name || "Гравець");
+    await notifyAdmin(
+      `🎁 <b>Вивід подарунка!</b>\n\n` +
+      `👤 ${winnerName}\n🆔 <code>${uid}</code>\n` +
+      `🎀 ${prize.emoji} ${prize.label} (${prize.price} ⭐️)`
+    );
+
     res.json({ ok: true, result });
   } catch (err) {
     console.error("sendGift error:", err.message);
@@ -483,15 +540,48 @@ app.post("/create-invoice", async (req, res) => {
     const authUser = requireAuth(req, res);
     if (!authUser) return;
     if (!bot) return res.json({ ok: false, error: "BOT_TOKEN missing" });
-    const { amount } = req.body;
+    const { amount, promoCode } = req.body;
     const amt = Number(amount);
     if (!amt || amt < 1) return res.json({ ok: false, error: "Invalid params" });
+
+    let bonusPercent = 0;
+    let promoId = null;
+
+    if (promoCode) {
+      const clean = String(promoCode).trim().toUpperCase();
+      const pr = await pool.query(
+        "SELECT * FROM deposit_promos WHERE code = $1 AND is_active = TRUE AND valid_until > NOW()",
+        [clean]
+      );
+      if (pr.rows.length === 0) {
+        return res.json({ ok: false, error: "Невірний або прострочений промокод" });
+      }
+      const promo = pr.rows[0];
+      const used = await pool.query(
+        "SELECT 1 FROM deposit_promo_uses WHERE code_id = $1 AND user_id = $2",
+        [promo.id, Number(authUser.id)]
+      );
+      if (used.rows.length > 0) {
+        return res.json({ ok: false, error: "Ти вже використав цей промокод" });
+      }
+      bonusPercent = promo.bonus_percent;
+      promoId = promo.id;
+    }
+
+    const payloadObj = { userId: Number(authUser.id), amount: amt };
+    if (promoId) {
+      payloadObj.promoId = promoId;
+      payloadObj.bonusPercent = bonusPercent;
+    }
+
     const link = await bot.createInvoiceLink(
-      "Поповнення зірок", "Поповнення балансу Telegram Stars",
-      JSON.stringify({ userId: Number(authUser.id), amount: amt }), "", "XTR",
+      "Поповнення зірок",
+      bonusPercent > 0 ? `Поповнення +${bonusPercent}% бонусу` : "Поповнення балансу Telegram Stars",
+      JSON.stringify(payloadObj),
+      "", "XTR",
       [{ label: "Зірки", amount: amt }]
     );
-    res.json({ ok: true, link });
+    res.json({ ok: true, link, bonusPercent });
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
@@ -616,97 +706,6 @@ app.post("/claim-task", async (req, res) => {
     if (remaining < 0) remaining = 0;
     res.json({ ok: true, reward, balance: row.balance, spins: row.spins, remaining });
   } catch (err) { res.json({ ok: false, error: err.message }); }
-});
-
-app.get("/promo-stats/:userId", async (req, res) => {
-  try {
-    const authUser = requireAuth(req, res);
-    if (!authUser) return;
-    const uid = Number(authUser.id);
-    const dateStr = getKyivDateString();
-    const codeRes = await pool.query(
-      "SELECT * FROM promo_codes WHERE valid_date = $1 AND is_active = TRUE AND expires_at > NOW() ORDER BY id DESC LIMIT 1",
-      [dateStr]
-    );
-    let codeRow = codeRes.rows[0] || null;
-    let usedCount = 0, maxActivations = PROMO_MAX_ACTIVATIONS, remaining = 0, hasActivatedToday = false;
-    if (codeRow) {
-      usedCount = codeRow.used_count;
-      maxActivations = codeRow.max_activations;
-      remaining = Math.max(0, maxActivations - usedCount);
-      const act = await pool.query("SELECT 1 FROM promo_activations WHERE code_id = $1 AND user_id = $2", [codeRow.id, uid]);
-      hasActivatedToday = act.rows.length > 0;
-    }
-    res.json({
-      ok: true,
-      hasPromoToday: !!codeRow,
-      reward: PROMO_REWARD,
-      maxActivations,
-      usedCount,
-      remaining,
-      hasActivatedToday,
-      channelUrl: "https://t.me/" + CHANNEL_USERNAME.replace("@", "")
-    });
-  } catch (err) { res.json({ ok: false, error: err.message }); }
-});
-
-app.post("/activate-promo", async (req, res) => {
-  try {
-    const authUser = requireAuth(req, res);
-    if (!authUser) return;
-    const uid = Number(authUser.id);
-    const code = req.body.code;
-    if (!code) return res.json({ ok: false, error: "Введи код" });
-    const cleanCode = String(code).trim().toUpperCase();
-    if (!bot) return res.json({ ok: false, error: "BOT_TOKEN missing" });
-
-    try {
-      const member = await bot.getChatMember(CHANNEL_USERNAME, uid);
-      const okStatus = ["member", "administrator", "creator"].includes(member.status) || (member.status === "restricted" && member.is_member);
-      if (!okStatus) {
-        return res.json({
-          ok: false, needSubscribe: true,
-          channelUrl: "https://t.me/" + CHANNEL_USERNAME.replace("@", ""),
-          error: "Спочатку підпишись на канал " + CHANNEL_USERNAME
-        });
-      }
-    } catch (e) {
-      return res.json({
-        ok: false, needSubscribe: true,
-        channelUrl: "https://t.me/" + CHANNEL_USERNAME.replace("@", ""),
-        error: "Не вдалося перевірити підписку на канал. Переконайся, що бот адмін @rodon_official."
-      });
-    }
-
-    const codeRes = await pool.query("SELECT * FROM promo_codes WHERE code = $1 AND is_active = TRUE AND expires_at > NOW()", [cleanCode]);
-    if (codeRes.rows.length === 0) return res.json({ ok: false, error: "Невірний або прострочений код" });
-    const promo = codeRes.rows[0];
-
-    if (promo.used_count >= promo.max_activations) return res.json({ ok: false, error: "Ліміт активацій вичерпано (3/3)" });
-
-    const already = await pool.query(
-      `SELECT 1 FROM promo_activations pa
-       JOIN promo_codes pc ON pc.id = pa.code_id
-       WHERE pa.user_id = $1 AND pc.valid_date = $2`,
-      [uid, promo.valid_date]
-    );
-    if (already.rows.length > 0) return res.json({ ok: false, error: "Ти вже активував промокод сьогодні" });
-
-    await pool.query("INSERT INTO users (user_id, balance, spins, weekly_spins) VALUES ($1, 0, 0, 0) ON CONFLICT (user_id) DO NOTHING", [uid]);
-    const upd = await pool.query("UPDATE users SET balance = balance + $1 WHERE user_id = $2 RETURNING balance", [promo.reward, uid]);
-    await pool.query("UPDATE promo_codes SET used_count = used_count + 1 WHERE id = $1", [promo.id]);
-    await pool.query("INSERT INTO promo_activations (code_id, user_id) VALUES ($1, $2)", [promo.id, uid]);
-
-    res.json({
-      ok: true,
-      reward: promo.reward,
-      balance: upd.rows[0].balance,
-      remaining: Math.max(0, promo.max_activations - (promo.used_count + 1))
-    });
-  } catch (err) {
-    console.error("activate-promo error:", err.message);
-    res.json({ ok: false, error: err.message });
-  }
 });
 
 const PORT = process.env.PORT || 3000;
