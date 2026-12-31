@@ -27,8 +27,19 @@ const DAILY_BONUS = 10;
 const PREMIUM_BONUS_MULT = 1.1;
 const ADMIN_INFINITE = 999999;
 const PLINKO_MIN_BET = 10;
+const UPGRADE_EDGE = 0.9;
+const UPGRADE_MIN = 5;
+const UPGRADE_MAX = 85;
 
 function isAdmin(uid) { return Number(uid) === ADMIN_ID; }
+
+// Етапи апгрейду (від серця до алмаза)
+const UPGRADE_TIERS = [
+  { id: "heart",   emoji: "💗", label: "Серце",   value: 15,  rarity: "common" },
+  { id: "rose",    emoji: "🌹", label: "Роза",    value: 25,  rarity: "uncommon" },
+  { id: "cake",    emoji: "🎂", label: "Торт",    value: 50,  rarity: "rare" },
+  { id: "diamond", emoji: "💎", label: "Алмаз",   value: 100, rarity: "legendary" }
+];
 
 const CASES = {
   bronze: { id: "bronze", name: "Bronze кейс", emoji: "🥉", price: 10, prizes: [
@@ -128,6 +139,7 @@ async function initDb() {
     await pool.query(`CREATE TABLE IF NOT EXISTS deposit_promo_uses (id SERIAL PRIMARY KEY, code_id INTEGER NOT NULL REFERENCES deposit_promos(id), user_id BIGINT NOT NULL, used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE(code_id, user_id))`);
     await pool.query(`CREATE TABLE IF NOT EXISTS raffles (id SERIAL PRIMARY KEY, prize_name TEXT NOT NULL, prize_emoji TEXT NOT NULL, prize_cost INTEGER NOT NULL, ticket_price INTEGER NOT NULL, max_tickets INTEGER NOT NULL, tickets_sold INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', winner_id BIGINT, winner_name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), finished_at TIMESTAMPTZ)`);
     await pool.query(`CREATE TABLE IF NOT EXISTS raffle_tickets (id SERIAL PRIMARY KEY, raffle_id INTEGER NOT NULL REFERENCES raffles(id), user_id BIGINT NOT NULL, bought_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS upgrade_history (id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, from_tier TEXT NOT NULL, target_tier TEXT NOT NULL, stake INTEGER NOT NULL, bonus INTEGER NOT NULL, chance REAL NOT NULL, success BOOLEAN NOT NULL, won INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
     console.log("DB ready");
   } catch (e) { console.error("DB init error:", e.message); }
 }
@@ -187,7 +199,7 @@ async function checkUserEligibilityForRaffle(uid) {
     if (spins < 1) return { ok: false, error: "Зроби хоч 1 прокрут рулетки, щоб брати участь" };
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: "Не вдалося перевірити підписку. Переконайся, що бот адмін @rodon_official." };
+    return { ok: false, error: "Не вдалося перевірити підписку. Бот має бути адмін @rodon_official." };
   }
 }
 
@@ -635,6 +647,59 @@ app.post("/plinko-play", async (req, res) => {
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
+// ---- UPGRADE (новий, без NFT) ----
+app.get("/upgrade-tiers", (req, res) => {
+  res.json({ ok: true, tiers: UPGRADE_TIERS });
+});
+
+app.post("/upgrade", async (req, res) => {
+  try {
+    const au = requireAuth(req, res); if (!au) return;
+    const uid = Number(au.id);
+    const { fromTier, targetTier, bonusStars } = req.body;
+    if (!fromTier || !targetTier) return res.json({ ok: false, error: "Обери рівень та ціль" });
+    const fromDef = UPGRADE_TIERS.find(t => t.id === fromTier);
+    const targetDef = UPGRADE_TIERS.find(t => t.id === targetTier);
+    if (!fromDef || !targetDef) return res.json({ ok: false, error: "Невідомий рівень" });
+    if (targetDef.value <= fromDef.value) return res.json({ ok: false, error: "Ціль має бути вища" });
+
+    const bonus = Math.max(0, Number(bonusStars) || 0);
+    const totalBet = fromDef.value + bonus;
+
+    let chance = (totalBet / targetDef.value) * UPGRADE_EDGE * 100;
+    if (chance > UPGRADE_MAX) chance = UPGRADE_MAX;
+    if (chance < UPGRADE_MIN) return res.json({ ok: false, error: `Шанс замалий (${chance.toFixed(1)}%). Додай бонус.` });
+
+    const age = await pool.query("SELECT age_confirmed FROM users WHERE user_id = $1", [uid]);
+    if (!age.rows[0]?.age_confirmed) return res.json({ ok: false, error: "Підтверди 18+", needAge: true });
+
+    const lim = await checkDailyLoss(uid, totalBet); if (!lim.ok) return res.json({ ok: false, error: lim.error });
+
+    const nb = await deductStars(uid, totalBet);
+    if (nb === null) return res.json({ ok: false, error: `Недостатньо ⭐️ (треба ${totalBet})` });
+
+    const roll = Math.random() * 100;
+    const success = roll < chance;
+    let won = 0;
+    if (success) { await addStars(uid, targetDef.value); won = targetDef.value; }
+    else { await recordLoss(uid, totalBet); }
+
+    await pool.query("INSERT INTO upgrade_history (user_id, from_tier, target_tier, stake, bonus, chance, success, won) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+      [uid, fromTier, targetTier, fromDef.value, bonus, chance, success, won]);
+    await pool.query("INSERT INTO game_history (user_id, game, bet, win) VALUES ($1,'upgrade',$2,$3)", [uid, totalBet, won]);
+
+    res.json({
+      ok: true,
+      success,
+      chance: Math.round(chance * 10) / 10,
+      balance: await getBalance(uid),
+      won,
+      fromDef,
+      targetDef
+    });
+  } catch (err) { res.json({ ok: false, error: err.message }); }
+});
+
 app.post("/premium-buy", async (req, res) => {
   try {
     const au = requireAuth(req, res); if (!au) return;
@@ -649,6 +714,7 @@ app.post("/premium-buy", async (req, res) => {
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
+// ---- RAFFLES ----
 app.get("/raffles", async (req, res) => {
   try {
     const au = requireAuth(req, res); if (!au) return;
@@ -688,17 +754,14 @@ app.post("/raffle-buy", async (req, res) => {
     const rR = await pool.query("SELECT * FROM raffles WHERE id = $1 AND status = 'active'", [raffleId]);
     if (!rR.rows.length) return res.json({ ok: false, error: "Розіграш завершено" });
     const raffle = rR.rows[0];
-
     if (raffle.tickets_sold >= raffle.max_tickets) return res.json({ ok: false, error: "Усі квитки продані" });
 
     const age = await pool.query("SELECT age_confirmed FROM users WHERE user_id = $1", [uid]);
     if (!age.rows[0]?.age_confirmed) return res.json({ ok: false, error: "Підтверди 18+", needAge: true });
 
-    const lim = await checkDailyLoss(uid, raffle.ticket_price);
-    if (!lim.ok) return res.json({ ok: false, error: lim.error });
-
+    const lim = await checkDailyLoss(uid, raffle.ticket_price); if (!lim.ok) return res.json({ ok: false, error: lim.error });
     const nb = await deductStars(uid, raffle.ticket_price);
-    if (nb === null) return res.json({ ok: false, error: "Недостатньо ⭐️ (потрібно " + raffle.ticket_price + ")" });
+    if (nb === null) return res.json({ ok: false, error: `Недостатньо ⭐️ (треба ${raffle.ticket_price})` });
 
     await pool.query("INSERT INTO raffle_tickets (raffle_id, user_id) VALUES ($1, $2)", [raffleId, uid]);
     const upd = await pool.query("UPDATE raffles SET tickets_sold = tickets_sold + 1 WHERE id = $1 RETURNING tickets_sold, max_tickets", [raffleId]);
