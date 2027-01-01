@@ -19,8 +19,10 @@ const ADMIN_ID = 8778610229;
 const CHANNEL_USERNAME = "@rodon_official";
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PARTICIPANTS = 3;
+
 const SPIN_GIFT_COST = 40;
-const SPIN_STAR_COST = 20;
+const SPIN_STAR_COST = 30;          // ← було 20, тепер 30
+
 const DAILY_LOSS_LIMIT = 1000;
 const PREMIUM_PRICE = 200;
 const PREMIUM_BONUS = 50;
@@ -28,11 +30,12 @@ const DAILY_BONUS = 10;
 const PREMIUM_BONUS_MULT = 1.1;
 const ADMIN_INFINITE = 999999;
 const PLINKO_MIN_BET = 10;
-const RAFFLE_TICKET_PRICE = 10;
+
+const RAFFLE_TICKET_PRICE = 10;     // ← 10 ⭐️ за квиток
 const RAFFLE_MAX_TICKETS = 30;
 const RAFFLE_PRIZE_EMOJI = "🧸";
-const RAFFLE_PRIZE_NAME = "🎄 Новорічний ведмідь";
-const RAFFLE_PRIZE_COST = 50;
+const RAFFLE_PRIZE_NAME = "🎄 Новорічний ведмідь з мішком";
+const RAFFLE_PRIZE_COST = 50;       // ← подарунок за 50 ⭐️
 
 function isAdmin(uid) { return Number(uid) === ADMIN_ID; }
 
@@ -169,15 +172,27 @@ async function isPremium(uid) {
   return pu && new Date(pu) > new Date();
 }
 
+// Шукає новий 50-зірковий подарунок (новорічний ведмідь з мішком)
 async function findBearGift() {
   if (!bot) return null;
   try {
     const giftsData = await bot._request("getAvailableGifts", {});
     const gifts = giftsData.gifts || [];
-    let bear = gifts.find(g => g.sticker && g.sticker.emoji === "🧸" && g.star_count === 50);
-    if (!bear) bear = gifts.find(g => g.sticker && g.sticker.emoji === "🧸");
-    if (!bear) bear = gifts.find(g => g.star_count === 50);
-    return bear || null;
+
+    // 1) 50-зірковий подарунок з emoji ведмедя/мішка/новорічний
+    let gift = gifts.find(g =>
+      g.star_count === 50 &&
+      g.sticker &&
+      ["🧸", "👜", "👝", "🎅", "🎄"].includes(g.sticker.emoji)
+    );
+
+    // 2) будь-який 50-зірковий
+    if (!gift) gift = gifts.find(g => g.star_count === 50);
+
+    // 3) будь-який ведмідь
+    if (!gift) gift = gifts.find(g => g.sticker && g.sticker.emoji === "🧸");
+
+    return gift || null;
   } catch (e) { console.error("findBearGift:", e.message); return null; }
 }
 
@@ -193,7 +208,7 @@ async function trySendBearGift(uid, text) {
     await bot._request("sendGift", {
       user_id: uid,
       gift_id: bear.id,
-      text: text || "🎄 Твій новорічний ведмідь!"
+      text: text || "🎄 Твій новорічний ведмідь з мішком!"
     });
     return { ok: true };
   } catch (e) { console.error("sendBearGift:", e.message); return { ok: false, error: e.message }; }
@@ -211,13 +226,35 @@ async function checkUserEligibilityForRaffle(uid) {
   } catch (e) { return { ok: false, error: "Не вдалося перевірити підписку" }; }
 }
 
+// Створює новий розіграш АБО оновлює старий активний (і скидає, якщо ціна/приз були старі)
 async function ensureActiveRaffle() {
   if (!pool) return;
   try {
-    const r = await pool.query("SELECT id FROM raffles WHERE status = 'active' LIMIT 1");
+    const r = await pool.query("SELECT * FROM raffles WHERE status = 'active' ORDER BY id DESC LIMIT 1");
     if (r.rows.length === 0) {
-      await pool.query("INSERT INTO raffles (prize_name, prize_emoji, prize_cost, ticket_price, max_tickets) VALUES ($1,$2,$3,$4,$5)",
-        [RAFFLE_PRIZE_NAME, RAFFLE_PRIZE_EMOJI, RAFFLE_PRIZE_COST, RAFFLE_TICKET_PRICE, RAFFLE_MAX_TICKETS]);
+      await pool.query(
+        "INSERT INTO raffles (prize_name, prize_emoji, prize_cost, ticket_price, max_tickets) VALUES ($1,$2,$3,$4,$5)",
+        [RAFFLE_PRIZE_NAME, RAFFLE_PRIZE_EMOJI, RAFFLE_PRIZE_COST, RAFFLE_TICKET_PRICE, RAFFLE_MAX_TICKETS]
+      );
+    } else {
+      const cur = r.rows[0];
+      const needsReset =
+        Number(cur.ticket_price) !== RAFFLE_TICKET_PRICE ||
+        Number(cur.prize_cost) !== RAFFLE_PRIZE_COST ||
+        cur.prize_name !== RAFFLE_PRIZE_NAME;
+
+      if (needsReset) {
+        await pool.query("DELETE FROM raffle_tickets WHERE raffle_id = $1", [cur.id]);
+        await pool.query(
+          "UPDATE raffles SET prize_name=$1, prize_emoji=$2, prize_cost=$3, ticket_price=$4, max_tickets=$5, tickets_sold=0 WHERE id=$6",
+          [RAFFLE_PRIZE_NAME, RAFFLE_PRIZE_EMOJI, RAFFLE_PRIZE_COST, RAFFLE_TICKET_PRICE, RAFFLE_MAX_TICKETS, cur.id]
+        );
+      } else {
+        await pool.query(
+          "UPDATE raffles SET prize_name=$1, prize_emoji=$2, max_tickets=$3 WHERE id=$4",
+          [RAFFLE_PRIZE_NAME, RAFFLE_PRIZE_EMOJI, RAFFLE_MAX_TICKETS, cur.id]
+        );
+      }
     }
   } catch (e) { console.error("ensureActiveRaffle:", e.message); }
 }
@@ -461,7 +498,6 @@ app.post("/spin", async (req, res) => {
       if (sendRes.ok) {
         bearSent = true;
       } else {
-        // fallback - 50⭐ virtual
         await addStars(uid, 50);
         bearError = sendRes.error;
         resultType = "stars";
@@ -487,7 +523,7 @@ app.post("/spin", async (req, res) => {
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
-// Roulette 2 - stars only (20⭐)
+// Roulette 2 - stars only (30⭐)
 app.post("/spin-stars", async (req, res) => {
   try {
     const au = requireAuth(req, res); if (!au) return;
