@@ -21,7 +21,7 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PARTICIPANTS = 3;
 
 const SPIN_GIFT_COST = 40;
-const SPIN_STAR_COST = 30;          // ← було 20, тепер 30
+const SPIN_STAR_COST = 30;
 
 const DAILY_LOSS_LIMIT = 1000;
 const PREMIUM_PRICE = 200;
@@ -31,24 +31,27 @@ const PREMIUM_BONUS_MULT = 1.1;
 const ADMIN_INFINITE = 999999;
 const PLINKO_MIN_BET = 10;
 
-const RAFFLE_TICKET_PRICE = 10;     // ← 10 ⭐️ за квиток
+const RAFFLE_TICKET_PRICE = 10;
 const RAFFLE_MAX_TICKETS = 30;
 const RAFFLE_PRIZE_EMOJI = "🧸";
 const RAFFLE_PRIZE_NAME = "🎄 Новорічний ведмідь з мішком";
-const RAFFLE_PRIZE_COST = 50;       // ← подарунок за 50 ⭐️
+const RAFFLE_PRIZE_COST = 50;
 
 function isAdmin(uid) { return Number(uid) === ADMIN_ID; }
 
+// Рулетка подарунків — 11 подарунків, ціни 1-в-1 з каталогом Telegram
 const SPIN_GIFTS = [
-  { type: "stars", emoji: "💗", label: "Серце",  chance: 50,  price: 15 },
-  { type: "stars", emoji: "🌹", label: "Роза",   chance: 40,  price: 25 },
-  { type: "stars", emoji: "🎂", label: "Торт",   chance: 3,   price: 50 },
-  { type: "stars", emoji: "💐", label: "Букет",  chance: 2,   price: 50 },
-  { type: "stars", emoji: "🚀", label: "Ракета", chance: 2,   price: 50 },
-  { type: "stars", emoji: "🏆", label: "Кубок",  chance: 1,   price: 100 },
-  { type: "stars", emoji: "💎", label: "Алмаз",  chance: 1,   price: 100 },
-  { type: "stars", emoji: "💍", label: "Кільце", chance: 0.5, price: 100 },
-  { type: "bear",  emoji: "🧸", label: "Ведмідь", chance: 0.5, price: 50 }
+  { type: "gift", category: "heart",     emoji: "💝", label: "Серце",      chance: 45,  price: 15  },
+  { type: "gift", category: "giftbox",   emoji: "🎁", label: "Подарунок",  chance: 12,  price: 25  },
+  { type: "gift", category: "rose",      emoji: "🌹", label: "Роза",       chance: 15,  price: 25  },
+  { type: "gift", category: "cake",      emoji: "🎂", label: "Торт",       chance: 3,   price: 50  },
+  { type: "gift", category: "bouquet",   emoji: "💐", label: "Букет",      chance: 4,   price: 50  },
+  { type: "gift", category: "rocket",    emoji: "🚀", label: "Ракета",     chance: 4,   price: 50  },
+  { type: "gift", category: "champagne", emoji: "🍾", label: "Шампанське", chance: 4,   price: 50  },
+  { type: "gift", category: "bear",      emoji: "🧸", label: "Ведмідь",    chance: 5,   price: 50  },
+  { type: "gift", category: "cup",       emoji: "🏆", label: "Кубок",      chance: 2.5, price: 100 },
+  { type: "gift", category: "diamond",   emoji: "💎", label: "Алмаз",      chance: 2.5, price: 100 },
+  { type: "gift", category: "ring",      emoji: "💍", label: "Кільце",     chance: 3,   price: 100 }
 ];
 
 const SPIN_STARS = [
@@ -172,46 +175,69 @@ async function isPremium(uid) {
   return pu && new Date(pu) > new Date();
 }
 
-// Шукає новий 50-зірковий подарунок (новорічний ведмідь з мішком)
-async function findBearGift() {
-  if (!bot) return null;
-  try {
-    const giftsData = await bot._request("getAvailableGifts", {});
-    const gifts = giftsData.gifts || [];
+// ─── УНІВЕРСАЛЬНА ВІДПРАВКА РЕАЛЬНИХ ПОДАРУНКІВ ─────────────────────────────
 
-    // 1) 50-зірковий подарунок з emoji ведмедя/мішка/новорічний
-    let gift = gifts.find(g =>
-      g.star_count === 50 &&
-      g.sticker &&
-      ["🧸", "👜", "👝", "🎅", "🎄"].includes(g.sticker.emoji)
-    );
+const GIFT_MATCH = {
+  heart:     ["💝", "💗", "❤️", "💖", "💘", "💕"],
+  giftbox:   ["🎁", "🎀"],
+  rose:      ["🌹", "🌷", "🥀"],
+  cake:      ["🎂", "🍰", "🧁"],
+  bouquet:   ["💐", "🏵️"],
+  rocket:    ["🚀"],
+  champagne: ["🍾", "🥂"],
+  bear:      ["🧸", "🐻", "🐻‍❄️", "🎅", "🎄"],
+  cup:       ["🏆", "🥇"],
+  diamond:   ["💎", "💠"],
+  ring:      ["💍"]
+};
 
-    // 2) будь-який 50-зірковий
-    if (!gift) gift = gifts.find(g => g.star_count === 50);
+let giftCache = { ts: 0, gifts: [] };
 
-    // 3) будь-який ведмідь
-    if (!gift) gift = gifts.find(g => g.sticker && g.sticker.emoji === "🧸");
-
-    return gift || null;
-  } catch (e) { console.error("findBearGift:", e.message); return null; }
+async function getAvailableGiftsCached() {
+  if (Date.now() - giftCache.ts < 60_000 && giftCache.gifts.length) return giftCache.gifts;
+  const data = await bot._request("getAvailableGifts", {});
+  giftCache = { ts: Date.now(), gifts: data.gifts || [] };
+  return giftCache.gifts;
 }
 
-async function trySendBearGift(uid, text) {
+function findExactGift(category, price) {
+  const aliases = GIFT_MATCH[category] || [];
+  const gifts = giftCache.gifts.filter(g =>
+    g.sticker &&
+    Number(g.star_count) === Number(price) &&
+    Number(g.star_count) <= 100
+  );
+  // 1) точна ціна + правильний емодзі
+  let hit = gifts.find(g => aliases.includes(g.sticker.emoji));
+  if (hit) return hit;
+  // 2) якщо каталог віддає лише один подарунок за цією ціною — беремо його
+  if (gifts.length === 1) return gifts[0];
+  return null;
+}
+
+async function trySendRealGift(uid, category, price, caption) {
   if (!bot) return { ok: false, error: "Bot not ready" };
   try {
+    await getAvailableGiftsCached();
+    const gift = findExactGift(category, price);
+    if (!gift) return { ok: false, error: "no_gift_" + category + "_" + price };
+
     const balance = await bot._request("getMyStarBalance", {});
-    if (balance.amount < RAFFLE_PRIZE_COST) {
+    if (balance.amount < gift.star_count) {
       return { ok: false, error: "not_enough_bot_stars", botBalance: balance.amount };
     }
-    const bear = await findBearGift();
-    if (!bear) return { ok: false, error: "no_bear_gift" };
+
     await bot._request("sendGift", {
       user_id: uid,
-      gift_id: bear.id,
-      text: text || "🎄 Твій новорічний ведмідь з мішком!"
+      gift_id: gift.id,
+      text: caption || "🎄 Твій подарунок із рулетки Rodon!"
     });
-    return { ok: true };
-  } catch (e) { console.error("sendBearGift:", e.message); return { ok: false, error: e.message }; }
+
+    return { ok: true, gift: { id: gift.id, emoji: gift.sticker.emoji, stars: gift.star_count } };
+  } catch (e) {
+    console.error("sendRealGift:", e.message);
+    return { ok: false, error: e.message };
+  }
 }
 
 async function checkUserEligibilityForRaffle(uid) {
@@ -226,7 +252,6 @@ async function checkUserEligibilityForRaffle(uid) {
   } catch (e) { return { ok: false, error: "Не вдалося перевірити підписку" }; }
 }
 
-// Створює новий розіграш АБО оновлює старий активний (і скидає, якщо ціна/приз були старі)
 async function ensureActiveRaffle() {
   if (!pool) return;
   try {
@@ -269,7 +294,7 @@ async function drawRaffleWinner(raffleId) {
     const rfR = await pool.query("SELECT prize_name, prize_emoji, prize_cost FROM raffles WHERE id = $1", [raffleId]);
     const rf = rfR.rows[0];
 
-    const sendRes = await trySendBearGift(winnerId, "🎉 Ви виграли " + rf.prize_name + "! Вітаємо!");
+    const sendRes = await trySendRealGift(winnerId, "bear", RAFFLE_PRIZE_COST, "🎉 Ви виграли " + rf.prize_name + "! Вітаємо!");
     const sent = sendRes.ok;
 
     await pool.query("UPDATE raffles SET status = 'finished', winner_id = $1, winner_name = $2, finished_at = NOW() WHERE id = $3", [winnerId, winnerName, raffleId]);
@@ -477,7 +502,7 @@ function rollByChance(list) {
   return list[0];
 }
 
-// Roulette 1 - gifts (40⭐)
+// Roulette 1 — РЕАЛЬНІ ПОДАРУНКИ (40⭐)
 app.post("/spin", async (req, res) => {
   try {
     const au = requireAuth(req, res); if (!au) return;
@@ -489,21 +514,25 @@ app.post("/spin", async (req, res) => {
     const nb = await deductStars(uid, SPIN_GIFT_COST); if (nb === null) return res.json({ ok: false, error: "Недостатньо ⭐️" });
 
     const prize = rollByChance(SPIN_GIFTS);
-    let resultType = prize.type;
-    let bearSent = false;
-    let bearError = null;
+    let resultType = "stars_fallback";
+    let giftSent = false;
+    let giftError = null;
+    let fallbackStars = 0;
 
-    if (prize.type === "bear") {
-      const sendRes = await trySendBearGift(uid, "🎄 Твій новорічний ведмідь з рулетки!");
+    if (prize.type === "gift") {
+      const sendRes = await trySendRealGift(uid, prize.category, prize.price, `🎁 Твій ${prize.label} із рулетки!`);
       if (sendRes.ok) {
-        bearSent = true;
+        giftSent = true;
+        resultType = "gift";
       } else {
-        await addStars(uid, 50);
-        bearError = sendRes.error;
-        resultType = "stars";
+        giftError = sendRes.error;
+        fallbackStars = prize.price;
+        await addStars(uid, fallbackStars);
+        resultType = "stars_fallback";
       }
     } else {
       await addStars(uid, prize.price);
+      resultType = "stars";
     }
 
     await pool.query("UPDATE users SET spins = spins + 1, weekly_spins = COALESCE(weekly_spins,0) + 1 WHERE user_id = $1", [uid]);
@@ -516,14 +545,16 @@ app.post("/spin", async (req, res) => {
       try { await bot.sendMessage(row.referred_by, "🎉 Друг зробив перший прокрут! +10 ⭐️"); } catch(e){}
     }
 
-    if (prize.type !== "bear" && prize.price <= 15) await recordLoss(uid, SPIN_GIFT_COST - prize.price);
+    if (resultType === "stars_fallback" && fallbackStars < SPIN_GIFT_COST) {
+      await recordLoss(uid, SPIN_GIFT_COST - fallbackStars);
+    }
 
     const fb = await getBalance(uid);
-    res.json({ ok: true, balance: fb, win: { emoji: prize.emoji, label: prize.label, price: prize.price }, type: resultType, bearSent, bearError });
+    res.json({ ok: true, balance: fb, win: { emoji: prize.emoji, label: prize.label, price: prize.price }, type: resultType, giftSent, giftError });
   } catch (err) { res.json({ ok: false, error: err.message }); }
 });
 
-// Roulette 2 - stars only (30⭐)
+// Roulette 2 — зірки (30⭐) — БЕЗ ЗМІН
 app.post("/spin-stars", async (req, res) => {
   try {
     const au = requireAuth(req, res); if (!au) return;
